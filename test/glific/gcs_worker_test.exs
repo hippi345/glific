@@ -433,6 +433,137 @@ defmodule Glific.GcsWorkerTest do
              GcsWorker.download_file_to_temp("https://cdn.example.com/media.mp4", path, 1)
   end
 
+  test "download_file_to_temp/3 logs HTTP status for a provider invalid-media response" do
+    path = Path.join(System.tmp_dir!(), "gcs_invalid_status_test.mp4")
+    Req.Test.stub(Glific.PublicHttp, &Plug.Conn.send_resp(&1, 404, ""))
+    level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: level) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        assert {:error, {:provider_invalid_media, 404}} ==
+                 GcsWorker.download_file_to_temp(
+                   "https://cdn.example.com/media.mp4",
+                   path,
+                   1
+                 )
+      end)
+
+    assert log =~ "media download returned status 404"
+  end
+
+  describe "transient provider invalid media" do
+    defp gcs_job_media(message_media) do
+      %{
+        "contact_id" => 1,
+        "flow_id" => 0,
+        "id" => message_media.id,
+        "organization_id" => message_media.organization_id,
+        "sync_phase" => "incremental",
+        "type" => "image",
+        "url" => message_media.url
+      }
+    end
+
+    defp oban_job(media, meta \\ %{}) do
+      %Oban.Job{
+        id: nil,
+        args: %{"media" => media},
+        meta: meta,
+        attempt: 1,
+        max_attempts: 2
+      }
+    end
+
+    test "snoozes on a transient 404 then uploads after the media is available", attrs do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      Req.Test.stub(Glific.PublicHttp, fn conn ->
+        attempt = Agent.get_and_update(counter, fn n -> {n, n + 1} end)
+
+        if attempt == 0 do
+          Plug.Conn.send_resp(conn, 404, "")
+        else
+          Plug.Conn.send_resp(conn, 200, "fake-media-bytes")
+        end
+      end)
+
+      message_media = Fixtures.message_media_fixture(%{organization_id: attrs.organization_id})
+      media = gcs_job_media(message_media)
+      job = oban_job(media)
+
+      assert {:snooze, 120} = GcsWorker.perform(job)
+
+      with_mocks([
+        {Goth.Token, [],
+         [
+           fetch: fn _url ->
+             {:ok, %{token: "mock_access_token", expires: System.system_time(:second) + 120}}
+           end
+         ]},
+        {Waffle.Storage.Google.CloudStorage, [],
+         [
+           put: fn _, _, _ ->
+             {:ok,
+              %{
+                id: "mock-bucket/1/remote.png",
+                generation: "1",
+                selfLink: "https://www.googleapis.com/storage/v1/b/mock-bucket/o/remote.png"
+              }}
+           end
+         ]}
+      ]) do
+        job = oban_job(media, %{"invalid_media_retries" => 1})
+
+        assert :ok = GcsWorker.perform(job)
+
+        assert %MessageMedia{gcs_url: gcs_url} = Repo.get!(MessageMedia, message_media.id)
+        assert gcs_url =~ "storage.googleapis.com"
+        refute Repo.get!(MessageMedia, message_media.id).gcs_error
+      end
+    end
+
+    test "marks media permanently invalid only after the last snoozed retry", attrs do
+      Req.Test.stub(Glific.PublicHttp, &Plug.Conn.send_resp(&1, 404, ""))
+
+      message_media = Fixtures.message_media_fixture(%{organization_id: attrs.organization_id})
+      media = gcs_job_media(message_media)
+      job = oban_job(media)
+
+      assert {:snooze, 120} = GcsWorker.perform(job)
+
+      job = oban_job(media, %{"invalid_media_retries" => 1})
+      assert {:snooze, 300} = GcsWorker.perform(job)
+
+      job = oban_job(media, %{"invalid_media_retries" => 2})
+      assert {:snooze, 900} = GcsWorker.perform(job)
+
+      job = oban_job(media, %{"invalid_media_retries" => 3})
+
+      assert {:discard, error} = GcsWorker.perform(job)
+      assert error =~ GCS.invalid_media_error()
+
+      assert %MessageMedia{gcs_error: gcs_error} = Repo.get!(MessageMedia, message_media.id)
+      assert gcs_error =~ GCS.invalid_media_error()
+    end
+
+    test "perform logs the HTTP status before snoozing", attrs do
+      Req.Test.stub(Glific.PublicHttp, &Plug.Conn.send_resp(&1, 404, ""))
+      message_media = Fixtures.message_media_fixture(%{organization_id: attrs.organization_id})
+      level = Logger.level()
+      Logger.configure(level: :info)
+      on_exit(fn -> Logger.configure(level: level) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :info], fn ->
+          assert {:snooze, 120} = GcsWorker.perform(oban_job(gcs_job_media(message_media)))
+        end)
+
+      assert log =~ "media download returned status 404"
+    end
+  end
+
   describe "outbound_media_path/3" do
     test "puts the user's name in snake case, then the uuid and extension" do
       user = %Glific.Users.User{id: 7, name: "SAAS Admin"}
